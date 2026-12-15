@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Guru Live – teacher review</title>
+  <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@500;700;800&family=Noto+Sans+Devanagari:wght@500;700&family=Noto+Sans+Gujarati:wght@500;700&family=Noto+Sans+Bengali:wght@500;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="owl">🦉</span> AI Guru <b>Live</b> · review</div>
+    <div class="tag">Check each new video once. Approved videos are served to every student.</div>
+  </header>
+  <main>
+    <section class="card" id="login">
+      <h1>Teacher review</h1>
+      <form id="loginform" class="row">
+        <input id="token" type="password" placeholder="Reviewer token" autocomplete="current-password" />
+        <button class="btn primary" type="submit">Open</button>
+      </form>
+      <p id="loginerr" class="error" hidden></p>
+    </section>
+    <section id="queue" hidden>
+      <div class="tabs" id="tabs">
+        <button data-s="pending,flagged" class="on">To check</button>
+        <button data-s="verified">Verified</button>
+        <button data-s="rejected">Rejected</button>
+      </div>
+      <div id="list"></div>
+    </section>
+  </main>
+  <script type="module" src="/review.js"></script>
+</body>
+</html>

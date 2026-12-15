@@ -1,0 +1,28 @@
+{
+  // AI Guru Live – on-the-fly animated explainer (Cloudflare Worker)
+  "name": "ai-guru-live",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+
+  // Frontend files (index.html, review.html, js, css)
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/audio/*"] },
+
+  // Passages, videos, status – create with: npx wrangler d1 create ai-guru-live
+  "d1_databases": [
+    { "binding": "DB", "database_name": "ai-guru-live", "database_id": "d4e9851c-8127-4584-a824-41a202217bc5" }
+  ],
+
+  // Narration audio – create with: npx wrangler r2 bucket create ai-guru-live-audio
+  //"r2_buckets": [{ "binding": "AUDIO", "bucket_name": "ai-guru-live-audio" }],
+  "kv_namespaces": [{ "binding": "AUDIO_KV", "id": "a5821eba82a24d07a1918ca70d4e425f" }],
+
+  // Passage matching – create with: npx wrangler vectorize create ai-guru-passages --dimensions=768 --metric=cosine
+  "vectorize": [{ "binding": "VEC", "index_name": "ai-guru-passages" }],
+
+  "vars": {
+    "MATCH_THRESHOLD": "0.92",
+    "MOCK": "0"
+  },
+  "observability": { "enabled": true }
+}
