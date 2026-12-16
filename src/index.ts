@@ -478,6 +478,16 @@ export default {
         h.set("etag", obj.httpEtag);
         return new Response(obj.body, { headers: h });
       }
+      if (req.method === "GET" && p === "/api/health")
+        return json({
+          ok: true,
+          engine: env.ENGINE || "scene",
+          githubRepo: env.GITHUB_REPO || null,
+          githubTokenLength: env.GITHUB_TOKEN?.length ?? 0,
+          spaceTokenLength: env.SPACE_TOKEN?.length ?? 0,
+          spaceUrl: env.SPACE_URL || null,
+          mock: env.MOCK === "1",
+        });
       if (p.startsWith("/api/")) return fail(404, "Not found");
       return env.ASSETS.fetch(req);
     } catch (e: any) {
