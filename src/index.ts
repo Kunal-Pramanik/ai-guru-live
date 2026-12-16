@@ -159,7 +159,8 @@ async function plan(req: Request, env: Env, ctx: ExecutionContext) {
   if (existing) return json({ ok: true, video: videoOut(existing), cached: true });
 
   const engine = body?.engine === "scene" ? "scene" : body?.engine === "manim" ? "manim" : env.ENGINE === "manim" ? "manim" : "scene";
-  if (engine === "manim" && env.SPACE_URL && env.SPACE_TOKEN) {
+  const renderer = env.SPACE_TOKEN && ((env.GITHUB_REPO && env.GITHUB_TOKEN) || env.SPACE_URL);
+  if (engine === "manim" && renderer) {
     const started = await startManim(env, passage, lang);
     if (started) return json({ ok: true, video: videoOut(started), cached: false });
     // render service not reachable: fall through to the in-browser scene engine
@@ -251,7 +252,7 @@ async function voice(req: Request, env: Env) {
   }
 }
 
-/* ---------------- manim engine (render service on a Hugging Face Space) ---------------- */
+/* ---------------- manim engine (rendered on GitHub Actions, or on a render server) ---------------- */
 
 async function nextVersion(env: Env, passageId: string, lang: string) {
   const prev = await env.DB.prepare("SELECT MAX(version) v FROM videos WHERE passage_id = ? AND lang = ?").bind(passageId, lang).first<{ v: number | null }>();
@@ -267,19 +268,39 @@ async function startManim(env: Env, passage: any, lang: Lang) {
   )
     .bind(id, passage.id, lang, version, JSON.stringify({ title: passage.title || "", scenes: [] }), JSON.stringify(job), now(), now())
     .run();
+  const payload = { videoId: id, lang, passage: { text: passage.text, title: passage.title, subject: passage.subject, grade: passage.grade } };
   try {
-    const r = await fetch(env.SPACE_URL!.replace(/\/$/, "") + "/jobs", {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-space-token": env.SPACE_TOKEN! },
-      body: JSON.stringify({ videoId: id, lang, passage: { text: passage.text, title: passage.title, subject: passage.subject, grade: passage.grade } }),
-      signal: AbortSignal.timeout(90_000), // a sleeping Space can take a while to wake up
-    });
-    if (!r.ok) throw new Error(`render service answered ${r.status}`);
-    const q = (await r.json().catch(() => ({}))) as any;
-    if (q.ahead > 0) await setJob(env, id, { stage: "queued", detail: `${q.ahead} video(s) ahead in the queue`, at: now() });
+    if (env.GITHUB_REPO && env.GITHUB_TOKEN) {
+      // GitHub Actions: start the "Render video" workflow in the render repo
+      const r = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}/dispatches`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${env.GITHUB_TOKEN}`,
+          accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28",
+          "user-agent": "ai-guru-live",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ event_type: "render", client_payload: payload }),
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (r.status !== 204) throw new Error(`GitHub answered ${r.status}: ${(await r.text()).slice(0, 200)}`);
+      await setJob(env, id, { stage: "queued", detail: "Starting a render machine on GitHub (about a minute)", at: now() });
+    } else {
+      // render service running as a server (your own computer, a tunnel, or any host)
+      const r = await fetch(env.SPACE_URL!.replace(/\/$/, "") + "/jobs", {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-space-token": env.SPACE_TOKEN! },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(90_000),
+      });
+      if (!r.ok) throw new Error(`render service answered ${r.status}`);
+      const q = (await r.json().catch(() => ({}))) as any;
+      if (q.ahead > 0) await setJob(env, id, { stage: "queued", detail: `${q.ahead} video(s) ahead in the queue`, at: now() });
+    }
   } catch (e) {
     console.warn("render service unreachable", e);
-    await setJob(env, id, { stage: "failed", error: "Render service unreachable", at: now() });
+    await setJob(env, id, { stage: "failed", error: "Render service unreachable: " + String((e as any)?.message || e).slice(0, 200), at: now() });
     return null;
   }
   return env.DB.prepare("SELECT * FROM videos WHERE id = ?").bind(id).first<any>();

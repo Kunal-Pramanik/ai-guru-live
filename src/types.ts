@@ -16,7 +16,9 @@ export interface Env {
   MOCK?: string; // "1" = no Gemini calls (offline testing)
   ENGINE?: string; // "manim" = AI writes Manim code, rendered on the Space; "scene" = JSON plan drawn in the browser
   SPACE_URL?: string; // render service, e.g. https://<user>-ai-guru-render.hf.space
-  SPACE_TOKEN?: string; // secret shared with the render service
+  SPACE_TOKEN?: string; // secret shared with the render service (it signs every progress / result call)
+  GITHUB_REPO?: string; // render on GitHub Actions: "owner/repo" of the render repo, e.g. Kunal-Pramanik/ai-guru-render
+  GITHUB_TOKEN?: string; // secret: fine-grained token with Contents read+write on that one repo (to start the workflow)
 }
 
 export const LANGS = ["hi", "en", "gu", "bn", "mr"] as const;
