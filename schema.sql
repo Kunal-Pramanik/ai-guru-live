@@ -15,7 +15,12 @@ CREATE TABLE IF NOT EXISTS videos (
   passage_id  TEXT NOT NULL REFERENCES passages(id),
   lang        TEXT NOT NULL,
   version     INTEGER NOT NULL DEFAULT 1,
+  engine      TEXT NOT NULL DEFAULT 'scene', -- scene = JSON plan drawn in the browser, manim = rendered MP4
   plan        TEXT NOT NULL,              -- JSON scene plan (what the AI generated)
+  code        TEXT,                       -- Manim Python file written by the AI (manim engine)
+  job         TEXT,                       -- JSON render progress {stage, detail, attempt, at, error}
+  video_key   TEXT,                       -- key of the MP4 in storage
+  vtt         TEXT,                       -- subtitles (WebVTT)
   audio       TEXT,                       -- JSON array of audio keys per scene (null = browser voice)
   status      TEXT NOT NULL DEFAULT 'pending',   -- pending | verified | flagged | rejected
   checks      TEXT,                       -- JSON: automatic rule checks + AI review

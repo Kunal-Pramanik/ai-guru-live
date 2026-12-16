@@ -64,7 +64,8 @@ async function findPassage(env: Env, vector: number[]): Promise<{ id: string; sc
 
 async function liveVideo(env: Env, passageId: string, lang: Lang) {
   return env.DB.prepare(
-    "SELECT * FROM videos WHERE passage_id = ? AND lang = ? AND status != 'rejected' ORDER BY version DESC LIMIT 1",
+    `SELECT * FROM videos WHERE passage_id = ? AND lang = ? AND status != 'rejected'
+       AND (job IS NULL OR json_extract(job, '$.stage') != 'failed') ORDER BY version DESC LIMIT 1`,
   )
     .bind(passageId, lang)
     .first<any>();
@@ -83,6 +84,11 @@ function videoOut(row: any) {
     checks: row.checks ? JSON.parse(row.checks) : null,
     stats: row.stats ? JSON.parse(row.stats) : null,
     note: row.note,
+    engine: row.engine || "scene",
+    code: row.code ?? null,
+    job: row.job ? JSON.parse(row.job) : null,
+    videoUrl: row.video_key ? "/media/" + row.video_key : null,
+    vttUrl: row.vtt ? "/api/vtt/" + encodeURIComponent(row.id) : null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -152,6 +158,13 @@ async function plan(req: Request, env: Env, ctx: ExecutionContext) {
   const existing = await liveVideo(env, passage.id, lang);
   if (existing) return json({ ok: true, video: videoOut(existing), cached: true });
 
+  const engine = body?.engine === "scene" ? "scene" : body?.engine === "manim" ? "manim" : env.ENGINE === "manim" ? "manim" : "scene";
+  if (engine === "manim" && env.SPACE_URL && env.SPACE_TOKEN) {
+    const started = await startManim(env, passage, lang);
+    if (started) return json({ ok: true, video: videoOut(started), cached: false });
+    // render service not reachable: fall through to the in-browser scene engine
+  }
+
   const t0 = now();
   const generate = () =>
     mock(env)
@@ -218,13 +231,14 @@ async function voice(req: Request, env: Env) {
 
   const audio: (string | null)[] = row.audio ? JSON.parse(row.audio) : new Array(plan.scenes.length).fill(null);
   if (audio[scene]) return json({ ok: true, key: audio[scene], cached: true });
-  if (mock(env) || !env.AUDIO) return json({ ok: false, reason: "browser_voice" });
+  if (mock(env) || (!env.AUDIO && !env.AUDIO_KV)) return json({ ok: false, reason: "browser_voice" });
 
   const t0 = now();
   try {
     const { wav, usage } = await speak(env, plan.scenes[scene].narration, row.lang);
     const key = `${row.id}/${scene}.wav`;
-    await env.AUDIO.put(key, wav, { httpMetadata: { contentType: "audio/wav", cacheControl: "public, max-age=31536000, immutable" } });
+    if (env.AUDIO) await env.AUDIO.put(key, wav, { httpMetadata: { contentType: "audio/wav", cacheControl: "public, max-age=31536000, immutable" } });
+    else await env.AUDIO_KV!.put(key, wav);
     // re-read and merge, because the other scenes are voiced in parallel
     const fresh = await env.DB.prepare("SELECT audio FROM videos WHERE id = ?").bind(row.id).first<{ audio: string | null }>();
     const merged: (string | null)[] = fresh?.audio ? JSON.parse(fresh.audio) : new Array(plan.scenes.length).fill(null);
@@ -235,6 +249,150 @@ async function voice(req: Request, env: Env) {
     console.warn("TTS failed – browser voice will be used", e);
     return json({ ok: false, reason: "browser_voice" });
   }
+}
+
+/* ---------------- manim engine (render service on a Hugging Face Space) ---------------- */
+
+async function nextVersion(env: Env, passageId: string, lang: string) {
+  const prev = await env.DB.prepare("SELECT MAX(version) v FROM videos WHERE passage_id = ? AND lang = ?").bind(passageId, lang).first<{ v: number | null }>();
+  return (prev?.v ?? 0) + 1;
+}
+
+async function startManim(env: Env, passage: any, lang: Lang) {
+  const version = await nextVersion(env, passage.id, lang);
+  const id = `V-${passage.id}-${lang}-${version}`;
+  const job = { stage: "queued", detail: "Waiting for the render service", at: now() };
+  await env.DB.prepare(
+    "INSERT INTO videos (id, passage_id, lang, version, engine, plan, status, job, stats, created_at, updated_at) VALUES (?, ?, ?, ?, 'manim', ?, 'pending', ?, '{}', ?, ?)",
+  )
+    .bind(id, passage.id, lang, version, JSON.stringify({ title: passage.title || "", scenes: [] }), JSON.stringify(job), now(), now())
+    .run();
+  try {
+    const r = await fetch(env.SPACE_URL!.replace(/\/$/, "") + "/jobs", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-space-token": env.SPACE_TOKEN! },
+      body: JSON.stringify({ videoId: id, lang, passage: { text: passage.text, title: passage.title, subject: passage.subject, grade: passage.grade } }),
+      signal: AbortSignal.timeout(90_000), // a sleeping Space can take a while to wake up
+    });
+    if (!r.ok) throw new Error(`render service answered ${r.status}`);
+    const q = (await r.json().catch(() => ({}))) as any;
+    if (q.ahead > 0) await setJob(env, id, { stage: "queued", detail: `${q.ahead} video(s) ahead in the queue`, at: now() });
+  } catch (e) {
+    console.warn("render service unreachable", e);
+    await setJob(env, id, { stage: "failed", error: "Render service unreachable", at: now() });
+    return null;
+  }
+  return env.DB.prepare("SELECT * FROM videos WHERE id = ?").bind(id).first<any>();
+}
+
+async function setJob(env: Env, id: string, job: any) {
+  await env.DB.prepare("UPDATE videos SET job = ?, updated_at = ? WHERE id = ?").bind(JSON.stringify(job), now(), id).run();
+}
+
+const fromSpace = (req: Request, env: Env) => !!env.SPACE_TOKEN && req.headers.get("x-space-token") === env.SPACE_TOKEN;
+
+async function jobProgress(req: Request, env: Env) {
+  if (!fromSpace(req, env)) return fail(401, "bad token");
+  const b = (await req.json().catch(() => null)) as any;
+  const row = await env.DB.prepare("SELECT job FROM videos WHERE id = ?").bind(String(b?.videoId || "")).first<any>();
+  if (!row) return fail(404, "Unknown video");
+  const cur = row.job ? JSON.parse(row.job) : {};
+  if (cur.stage === "done" || cur.stage === "failed") return json({ ok: true, ignored: true });
+  await setJob(env, b.videoId, { stage: String(b.stage || ""), detail: String(b.detail || "").slice(0, 200), attempt: b.attempt ?? null, at: now() });
+  return json({ ok: true });
+}
+
+/** The Space streams the finished MP4 here first (raw body, no form parsing: cheap on CPU). */
+async function jobVideo(req: Request, env: Env) {
+  if (!fromSpace(req, env)) return fail(401, "bad token");
+  const id = new URL(req.url).searchParams.get("videoId") || "";
+  const row = await env.DB.prepare("SELECT id FROM videos WHERE id = ?").bind(id).first<any>();
+  if (!row || !req.body) return fail(404, "Unknown video");
+  const size = Number(req.headers.get("content-length") || 0);
+  if (size > 24 * 1024 * 1024) return fail(413, "Video larger than 24 MB");
+  const key = `mp4/${id}.mp4`;
+  if (env.AUDIO) await env.AUDIO.put(key, req.body, { httpMetadata: { contentType: "video/mp4", cacheControl: "public, max-age=31536000, immutable" } });
+  else if (env.AUDIO_KV) await env.AUDIO_KV.put(key, req.body);
+  else return fail(500, "No media storage bound (AUDIO or AUDIO_KV)");
+  return json({ ok: true, key });
+}
+
+/** Then it sends the plan, code, subtitles, stats and checks as JSON. */
+async function jobComplete(req: Request, env: Env, ctx: ExecutionContext) {
+  if (!fromSpace(req, env)) return fail(401, "bad token");
+  const b = (await req.json().catch(() => null)) as any;
+  const id = String(b?.videoId || "");
+  const row = await env.DB.prepare("SELECT v.*, p.text AS passage_text FROM videos v JOIN passages p ON p.id = v.passage_id WHERE v.id = ?").bind(id).first<any>();
+  if (!row) return fail(404, "Unknown video");
+  const meta = b.meta || {};
+  const key = `mp4/${id}.mp4`;
+  const stats = { ...(row.stats ? JSON.parse(row.stats) : {}), ...(meta.stats || {}), bytes: Number(b.bytes || 0) };
+  const checks = meta.checks || { ok: true, errors: [], warnings: [] };
+  await env.DB.prepare("UPDATE videos SET plan = ?, code = ?, vtt = ?, video_key = ?, stats = ?, checks = ?, job = ?, updated_at = ? WHERE id = ?")
+    .bind(
+      JSON.stringify(meta.plan || {}), String(meta.code || "").slice(0, 200_000), String(meta.vtt || "").slice(0, 100_000), key,
+      JSON.stringify(stats), JSON.stringify(checks), JSON.stringify({ stage: "done", at: now() }), now(), id,
+    )
+    .run();
+  ctx.waitUntil(aiReviewManim(env, id, row.passage_text, meta.plan, String(meta.code || ""), checks));
+  return json({ ok: true, key });
+}
+
+async function jobFailed(req: Request, env: Env) {
+  if (!fromSpace(req, env)) return fail(401, "bad token");
+  const b = (await req.json().catch(() => null)) as any;
+  await setJob(env, String(b?.videoId || ""), { stage: "failed", error: String(b?.error || "Render failed").slice(0, 600), at: now() });
+  return json({ ok: true });
+}
+
+async function aiReviewManim(env: Env, id: string, passageText: string, plan: any, code: string, report: any) {
+  if (mock(env)) {
+    report.ai = { verdict: "looks_correct", issues: [], model: "mock" };
+  } else {
+    try {
+      const scenes = (plan?.scenes || []).map((s: any, i: number) => `Scene ${i + 1} "${s.caption}"\n  shows: ${s.visual}\n  narration: ${s.narration}`).join("\n");
+      const r = await generateJson(env, "lite", {
+        system: REVIEW_SYSTEM + "\nYou also get the Manim code that draws it: check positions, order, labels and numbers in the code.",
+        schema: REVIEW_SCHEMA,
+        temperature: 0,
+        parts: [{ text: `PASSAGE:\n${passageText}\n\nSCENE PLAN:\n${scenes}\n\nMANIM CODE:\n${code.slice(0, 14000)}` }],
+      });
+      report.ai = { verdict: r.data.verdict, issues: (r.data.issues || []).slice(0, 10), model: r.usage.model };
+    } catch (e) {
+      console.warn("AI review failed", e);
+      return;
+    }
+  }
+  await env.DB.prepare("UPDATE videos SET checks = ? WHERE id = ?").bind(JSON.stringify(report), id).run();
+}
+
+/** Serve an MP4 (or audio) from R2 or KV, with HTTP Range support so the player can seek. */
+async function media(req: Request, env: Env, key: string) {
+  let buf: ArrayBuffer | null = null;
+  let type = key.endsWith(".mp4") ? "video/mp4" : "audio/wav";
+  if (env.AUDIO) {
+    const obj = await env.AUDIO.get(key);
+    if (obj) buf = await obj.arrayBuffer();
+  } else if (env.AUDIO_KV) {
+    buf = await env.AUDIO_KV.get(key, "arrayBuffer");
+  }
+  if (!buf) return fail(404, "Not found");
+  const size = buf.byteLength;
+  const h = new Headers({ "content-type": type, "accept-ranges": "bytes", "cache-control": "public, max-age=31536000, immutable" });
+  const m = /bytes=(\d*)-(\d*)/.exec(req.headers.get("range") || "");
+  if (m) {
+    let start = m[1] ? Number(m[1]) : size - Number(m[2] || 0);
+    let end = m[1] && m[2] ? Number(m[2]) : size - 1;
+    if (!m[1]) end = size - 1;
+    start = Math.max(0, start);
+    end = Math.min(size - 1, end);
+    if (start > end) return new Response(null, { status: 416, headers: { "content-range": `bytes */${size}` } });
+    h.set("content-range", `bytes ${start}-${end}/${size}`);
+    h.set("content-length", String(end - start + 1));
+    return new Response(buf.slice(start, end + 1), { status: 206, headers: h });
+  }
+  h.set("content-length", String(size));
+  return new Response(buf, { headers: h });
 }
 
 /* ---------------- status ---------------- */
@@ -260,7 +418,9 @@ async function review(req: Request, env: Env) {
   const list = status.split(",").filter((s) => ["pending", "verified", "flagged", "rejected"].includes(s));
   const rows = await env.DB.prepare(
     `SELECT v.*, p.text AS passage_text, p.title AS passage_title FROM videos v JOIN passages p ON p.id = v.passage_id
-     WHERE v.status IN (${list.map(() => "?").join(",")}) ORDER BY v.updated_at DESC LIMIT 50`,
+     WHERE v.status IN (${list.map(() => "?").join(",")})
+       AND (v.engine != 'manim' OR json_extract(v.job, '$.stage') = 'done')
+     ORDER BY v.updated_at DESC LIMIT 50`,
   )
     .bind(...list)
     .all<any>();
@@ -287,6 +447,17 @@ export default {
       if (req.method === "POST" && p === "/api/plan") return await plan(req, env, ctx);
       if (req.method === "POST" && p === "/api/voice") return await voice(req, env);
       if (req.method === "POST" && p === "/api/report") return await report(req, env);
+      if (req.method === "POST" && p === "/api/job/progress") return await jobProgress(req, env);
+      if (req.method === "PUT" && p === "/api/job/video") return await jobVideo(req, env);
+      if (req.method === "POST" && p === "/api/job/complete") return await jobComplete(req, env, ctx);
+      if (req.method === "POST" && p === "/api/job/failed") return await jobFailed(req, env);
+      if (req.method === "GET" && p.startsWith("/media/")) return await media(req, env, decodeURIComponent(p.slice(7)));
+      if (req.method === "GET" && p.startsWith("/api/vtt/")) {
+        const row = await env.DB.prepare("SELECT vtt FROM videos WHERE id = ?").bind(decodeURIComponent(p.slice(9))).first<any>();
+        return row?.vtt
+          ? new Response(row.vtt, { headers: { "content-type": "text/vtt; charset=utf-8", "cache-control": "public, max-age=3600" } })
+          : fail(404, "No subtitles");
+      }
       if (req.method === "GET" && p === "/api/review") return await review(req, env);
       if (req.method === "POST" && p === "/api/status") return await status(req, env);
       if (req.method === "GET" && p.startsWith("/api/video/")) {
@@ -294,6 +465,11 @@ export default {
         return row ? json({ video: videoOut(row) }) : fail(404, "Unknown video");
       }
       if (req.method === "GET" && p.startsWith("/audio/")) {
+        if (!env.AUDIO && env.AUDIO_KV) {
+          const buf = await env.AUDIO_KV.get(decodeURIComponent(p.slice(7)), "arrayBuffer");
+          if (!buf) return fail(404, "Not found");
+          return new Response(buf, { headers: { "content-type": "audio/wav", "cache-control": "public, max-age=31536000, immutable" } });
+        }
         if (!env.AUDIO) return fail(404, "No audio storage");
         const obj = await env.AUDIO.get(decodeURIComponent(p.slice(7)));
         if (!obj) return fail(404, "Not found");

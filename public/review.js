@@ -40,7 +40,7 @@ function card(v) {
   const left = el("div");
   left.append(el("h2", "", v.plan.title));
   const meta = el("div", "meta");
-  meta.append(el("span", "chip mono", `${v.passageId} · ${v.lang} · v${v.version}`), el("span", "badge " + v.status, v.status));
+  meta.append(el("span", "chip mono", `${v.passageId} · ${v.lang} · v${v.version}${v.engine === "manim" ? " · Manim" : ""}`), el("span", "badge " + v.status, v.status));
   if (v.note) meta.append(el("span", "muted", v.note));
   left.append(meta);
   head.append(left);
@@ -50,21 +50,52 @@ function card(v) {
   head.append(play);
   c.append(head);
 
-  // key frames: each scene at the end of its animation
+  // what to look at: the rendered MP4 (Manim engine) or key frames of the in-browser scenes
   const frames = el("div", "frames");
-  v.plan.scenes.forEach((s, i) => {
-    const f = el("figure", "frame");
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    f.append(svg);
-    frames.append(f);
-    c._builds.push(() => {
-      const sc = buildScene(svg, s);
-      sc.render(sc.end + 0.1);
+  if (v.engine === "manim") {
+    frames.className = "";
+    if (v.videoUrl) {
+      const vid = document.createElement("video");
+      vid.className = "rv-video";
+      vid.controls = true;
+      vid.preload = "metadata";
+      vid.src = v.videoUrl + "#t=3";
+      if (v.vttUrl) {
+        const t = document.createElement("track");
+        Object.assign(t, { kind: "subtitles", src: v.vttUrl, srclang: v.lang, label: "Subtitles", default: true });
+        vid.append(t);
+      }
+      frames.append(vid);
+    } else {
+      frames.append(el("p", "muted", `Render ${v.job?.stage || "not started"}${v.job?.error ? ": " + v.job.error : ""}`));
+    }
+    const ol = el("ol", "scenelist");
+    (v.plan.scenes || []).forEach((s) => {
+      const item = el("li");
+      item.append(el("b", "", s.caption + ": "), el("span", "", s.narration));
+      ol.append(item);
     });
-    const cap = el("figcaption");
-    cap.append(el("b", "", `${i + 1}. ${s.caption}`), el("span", "", s.narration));
-    f.append(cap);
-  });
+    frames.append(ol);
+    if (v.code) {
+      const d = el("details");
+      d.append(el("summary", "", "Manim code written by the AI"), el("pre", "code", v.code));
+      frames.append(d);
+    }
+  } else {
+    v.plan.scenes.forEach((s, i) => {
+      const f = el("figure", "frame");
+      const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+      f.append(svg);
+      frames.append(f);
+      c._builds.push(() => {
+        const sc = buildScene(svg, s);
+        sc.render(sc.end + 0.1);
+      });
+      const cap = el("figcaption");
+      cap.append(el("b", "", `${i + 1}. ${s.caption}`), el("span", "", s.narration));
+      f.append(cap);
+    });
+  }
 
   const side = el("div", "rv-side");
   const pt = el("details");
@@ -78,7 +109,9 @@ function card(v) {
   const ul = el("ul");
   (ch.errors || []).forEach((x) => ul.append(el("li", "bad", x)));
   (ch.warnings || []).forEach((x) => ul.append(el("li", "warn", x)));
-  if (!(ch.errors || []).length && !(ch.warnings || []).length) ul.append(el("li", "good", "Scene plan passed all rule checks"));
+  if (!(ch.errors || []).length && !(ch.warnings || []).length) ul.append(el("li", "good", v.engine === "manim" ? "Code passed the safety check and rendered" : "Scene plan passed all rule checks"));
+  if (ch.attempts && ch.attempts.length > 1)
+    ul.append(el("li", "warn", `Code needed ${ch.attempts.length} attempts (${ch.attempts.filter((a) => a.result !== "ok").map((a) => a.result).join(", ")} before success)`));
   if (ch.ai) {
     ul.append(el("li", ch.ai.verdict === "looks_correct" ? "good" : ch.ai.verdict === "wrong" ? "bad" : "warn", `AI second opinion: ${ch.ai.verdict.replace("_", " ")}`));
     (ch.ai.issues || []).forEach((x) => ul.append(el("li", "warn", "AI: " + x)));

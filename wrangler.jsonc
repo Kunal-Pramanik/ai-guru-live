@@ -6,7 +6,7 @@
   "compatibility_flags": ["nodejs_compat"],
 
   // Frontend files (index.html, review.html, js, css)
-  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/audio/*"] },
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*", "/audio/*", "/media/*"] },
 
   // Passages, videos, status – create with: npx wrangler d1 create ai-guru-live
   "d1_databases": [
@@ -22,7 +22,9 @@
 
   "vars": {
     "MATCH_THRESHOLD": "0.92",
-    "MOCK": "0"
+    "MOCK": "0",
+    "ENGINE": "manim",
+    "GITHUB_REPO": "Kunal-Pramanik/ai-guru-render"
   },
   "observability": { "enabled": true }
 }

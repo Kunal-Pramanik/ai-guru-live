@@ -5,6 +5,8 @@
     "dev": "wrangler dev",
     "db:local": "wrangler d1 execute ai-guru-live --local --file schema.sql",
     "db:remote": "wrangler d1 execute ai-guru-live --remote --file schema.sql",
+    "db:migrate:local": "wrangler d1 execute ai-guru-live --local --file migrations/0002_manim.sql",
+    "db:migrate:remote": "wrangler d1 execute ai-guru-live --remote --file migrations/0002_manim.sql",
     "deploy": "wrangler deploy",
     "check": "tsc -p ."
   },

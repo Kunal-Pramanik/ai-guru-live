@@ -2,6 +2,7 @@ export interface Env {
   ASSETS: Fetcher;
   DB: D1Database;
   AUDIO?: R2Bucket;
+  AUDIO_KV?: KVNamespace; // free alternative to R2 (no card needed)
   VEC?: VectorizeIndex;
 
   GEMINI_API_KEY?: string; // secret
@@ -13,6 +14,9 @@ export interface Env {
   EMBED_MODEL?: string;
   MATCH_THRESHOLD?: string;
   MOCK?: string; // "1" = no Gemini calls (offline testing)
+  ENGINE?: string; // "manim" = AI writes Manim code, rendered on the Space; "scene" = JSON plan drawn in the browser
+  SPACE_URL?: string; // render service, e.g. https://<user>-ai-guru-render.hf.space
+  SPACE_TOKEN?: string; // secret shared with the render service
 }
 
 export const LANGS = ["hi", "en", "gu", "bn", "mr"] as const;
